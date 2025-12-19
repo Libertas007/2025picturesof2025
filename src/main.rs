@@ -1,4 +1,7 @@
-use image::{self, GenericImageView, RgbaImage};
+use image::{self, GenericImageView, Rgba, RgbaImage};
+use rand::seq::SliceRandom;
+use rand::thread_rng;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -9,7 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("2. Rotate images");
     println!("3. Compute average hue");
     println!("4. Generate mosaic image");
-    print!("Enter choice (1, 2, 3, or 4): ");
+    println!("5. Generate color mosaic");
+    print!("Enter choice (1, 2, 3, 4, or 5): ");
     io::stdout().flush()?;
 
     let mut input = String::new();
@@ -21,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "2" => rotate_images()?,
         "3" => compute_color()?,
         "4" => generate_image()?,
+        "5" => generate_color_mosaic()?,
         _ => println!("Invalid choice"),
     }
 
@@ -288,4 +293,127 @@ fn generate_image() -> Result<(), Box<dyn std::error::Error>> {
     canvas.save("output.jpg")?;
     println!("Generated output.jpg");
     Ok(())
+}
+
+fn generate_color_mosaic() -> Result<(), Box<dyn std::error::Error>> {
+    const TILE: u32 = 250;
+    const GRID: u32 = 45;
+    const BLACK: Rgba<u8> = Rgba([0, 0, 0, 255]);
+
+    // 5x7 font for digits '2025', width = 5*4 + 3 spaces = 23, height = 7
+    const TEXT_ROWS: &[&str] = &[
+        "##### ##### ##### #####",
+        "....# #...# ....# #...",
+        "....# #...# ....# #...",
+        "##### #...# ##### #####",
+        "#.... #...# #.... ....#",
+        "#.... #...# #.... ....#",
+        "##### ##### ##### #####",
+    ];
+
+    let text_h = TEXT_ROWS.len() as u32;
+    let text_w = TEXT_ROWS.first().map(|s| s.len()).unwrap_or(0) as u32;
+    let start_row = (GRID.saturating_sub(text_h)) / 2;
+    let start_col = (GRID.saturating_sub(text_w)) / 2;
+
+    let mut text_positions: HashSet<(u32, u32)> = HashSet::new();
+    for (r, row_str) in TEXT_ROWS.iter().enumerate() {
+        for (c, ch) in row_str.chars().enumerate() {
+            if ch == '#' {
+                text_positions.insert((start_row + r as u32, start_col + c as u32));
+            }
+        }
+    }
+
+    let contents = fs::read_to_string("colors.txt")?;
+    let mut palette: Vec<Rgba<u8>> = contents
+        .lines()
+        .filter_map(|line| parse_hex_color(line.trim()))
+        .collect();
+
+    if palette.is_empty() {
+        return Err("colors.txt is empty or invalid".into());
+    }
+    if palette.len() == 1 && GRID > 1 {
+        return Err("Need at least 2 distinct colors to avoid adjacent duplicates".into());
+    }
+
+    let mut rng = thread_rng();
+    palette.shuffle(&mut rng);
+
+    let mut canvas: RgbaImage = RgbaImage::new(GRID * TILE, GRID * TILE);
+    let mut chosen: Vec<Vec<Rgba<u8>>> = vec![vec![Rgba([0, 0, 0, 0]); GRID as usize]; GRID as usize];
+    let mut tile_cache: HashMap<[u8; 4], RgbaImage> = HashMap::new();
+
+    for row in 0..GRID {
+        for col in 0..GRID {
+            // If this tile is part of the text, force black and skip adjacency checks
+            if text_positions.contains(&(row, col)) {
+                chosen[row as usize][col as usize] = BLACK;
+                let tile = tile_cache.entry(BLACK.0).or_insert_with(|| {
+                    image::ImageBuffer::from_pixel(TILE, TILE, BLACK)
+                });
+                let x = col * TILE;
+                let y = row * TILE;
+                image::imageops::replace(&mut canvas, tile, x.into(), y.into());
+                continue;
+            }
+
+            let mut candidates: Vec<Rgba<u8>> = palette
+                .iter()
+                .cloned()
+                .filter(|c| {
+                    let left_ok = if col == 0 {
+                        true
+                    } else {
+                        *c != chosen[row as usize][(col - 1) as usize]
+                    };
+                    let up_ok = if row == 0 {
+                        true
+                    } else {
+                        *c != chosen[(row - 1) as usize][col as usize]
+                    };
+                    // Also avoid matching forced black neighbors
+                    let left_black = col > 0 && chosen[row as usize][(col - 1) as usize] == BLACK;
+                    let up_black = row > 0 && chosen[(row - 1) as usize][col as usize] == BLACK;
+                    let not_black_neighbor = !(left_black && *c == BLACK) && !(up_black && *c == BLACK);
+                    left_ok && up_ok && not_black_neighbor
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                return Err("Palette too small to place colors without adjacency".into());
+            }
+
+            candidates.shuffle(&mut rng);
+            let color = candidates[0];
+            chosen[row as usize][col as usize] = color;
+
+            let tile = tile_cache.entry(color.0).or_insert_with(|| {
+                image::ImageBuffer::from_pixel(TILE, TILE, color)
+            });
+
+            let x = col * TILE;
+            let y = row * TILE;
+            image::imageops::replace(&mut canvas, tile, x.into(), y.into());
+        }
+    }
+
+    canvas.save("mosaic.jpg")?;
+    println!("Generated mosaic.jpg");
+    Ok(())
+}
+
+fn parse_hex_color(s: &str) -> Option<Rgba<u8>> {
+    if s.is_empty() {
+        return None;
+    }
+    let hex = s.strip_prefix('#').unwrap_or(s);
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Rgba([r, g, b, 255]))
 }
