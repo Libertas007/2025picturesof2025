@@ -1,4 +1,4 @@
-use image::{self, GenericImageView};
+use image::{self, GenericImageView, RgbaImage};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -7,7 +7,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Select operation:");
     println!("1. Convert images");
     println!("2. Rotate images");
-    print!("Enter choice (1 or 2): ");
+    println!("3. Compute average hue");
+    println!("4. Generate mosaic image");
+    print!("Enter choice (1, 2, 3, or 4): ");
     io::stdout().flush()?;
 
     let mut input = String::new();
@@ -17,6 +19,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match choice {
         "1" => convert_images()?,
         "2" => rotate_images()?,
+        "3" => compute_color()?,
+        "4" => generate_image()?,
         _ => println!("Invalid choice"),
     }
 
@@ -152,5 +156,136 @@ fn rotate_and_save(old_path: &Path, new_path: &Path, degrees: u32) -> Result<(),
     };
     
     rotated.save_with_format(new_path, image::ImageFormat::Jpeg)?;
+    Ok(())
+}
+
+fn compute_color() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = "small";
+    let mut rows: Vec<(String, f32)> = Vec::new();
+
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+
+        if path.is_file() {
+            if let Some(ext) = path.extension() {
+                let ext_str = ext.to_string_lossy().to_lowercase();
+                if matches!(ext_str.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "gif") {
+                    let filename = path.file_name().unwrap().to_string_lossy().to_string();
+                    match average_hue(&path) {
+                        Ok(h) => rows.push((filename, h)),
+                        Err(e) => eprintln!("Error computing hue for {:?}: {}", path, e),
+                    }
+                }
+            }
+        }
+    }
+
+    write_hues_csv("hues.csv", &rows)?;
+    println!("Saved hues.csv ({} entries)", rows.len());
+    Ok(())
+}
+
+fn average_hue(path: &Path) -> Result<f32, Box<dyn std::error::Error>> {
+    let img = image::open(path)?.to_rgba8();
+
+    let mut weighted_sum = 0.0f32;
+    let mut weight_total = 0.0f32;
+
+    for p in img.pixels() {
+        let r = p[0] as f32 / 255.0;
+        let g = p[1] as f32 / 255.0;
+        let b = p[2] as f32 / 255.0;
+        let a = p[3] as f32 / 255.0;
+
+        if a == 0.0 {
+            continue;
+        }
+
+        let (h, s, v) = rgb_to_hsv(r, g, b);
+        let weight = s * v;
+        weighted_sum += h * weight;
+        weight_total += weight;
+    }
+
+    let hue = if weight_total > 0.0 {
+        weighted_sum / weight_total
+    } else {
+        0.0
+    };
+
+    Ok(hue)
+}
+
+fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+
+    let h = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / delta % 6.0)
+    } else if max == g {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    let s = if max == 0.0 { 0.0 } else { delta / max };
+    let v = max;
+
+    (h, s, v)
+}
+
+fn write_hues_csv(path: &str, rows: &[(String, f32)]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = String::from("filename,hue\n");
+    for (name, hue) in rows {
+        buf.push_str(&format!("{},{}\n", name, hue));
+    }
+    fs::write(path, buf)?;
+    Ok(())
+}
+
+fn generate_image() -> Result<(), Box<dyn std::error::Error>> {
+    const TILE: u32 = 250;
+    const GRID: u32 = 45; // 45 x 45 = 2025 tiles
+
+    // Read and sort hues
+    let csv = fs::read_to_string("hues.csv")?;
+    let mut entries: Vec<(String, f32)> = csv
+        .lines()
+        .skip(1) // skip header
+        .filter_map(|line| {
+            let mut parts = line.splitn(2, ',');
+            let name = parts.next()?.to_string();
+            let hue: f32 = parts.next()?.parse().ok()?;
+            Some((name, hue))
+        })
+        .collect();
+
+    entries.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let max_tiles = (GRID * GRID) as usize;
+    let count = entries.len().min(max_tiles);
+
+    let mut canvas: RgbaImage = RgbaImage::new(GRID * TILE, GRID * TILE);
+
+    for (idx, (name, _hue)) in entries.into_iter().take(count).enumerate() {
+        let row = (idx as u32) / GRID;
+        let col = (idx as u32) % GRID;
+        let x = col * TILE;
+        let y = row * TILE;
+
+        let path = Path::new("small").join(&name);
+        let img = image::open(&path)?;
+        let tile = img.resize_exact(TILE, TILE, image::imageops::FilterType::Lanczos3);
+
+        image::imageops::replace(&mut canvas, &tile, x.into(), y.into());
+    }
+
+    canvas.save("output.jpg")?;
+    println!("Generated output.jpg");
     Ok(())
 }
